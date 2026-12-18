@@ -90,6 +90,20 @@ def _parse_batch(text, test_key):
     return []
 
 
+def _human_score(score):
+    """Красивый текст для предварительного результата."""
+    if isinstance(score, dict):
+        raw = score.get("raw")
+        level = score.get("level") or score.get("total_level")
+        parts = []
+        if raw is not None:
+            parts.append(f"сырой балл: {raw}")
+        if level:
+            parts.append(f"уровень: {level}")
+        return ", ".join(parts) if parts else "результат готов"
+    return str(score)
+
+
 async def _send_question(message, state, index):
     data = await state.get_data()
     key = data["test"]
@@ -129,12 +143,28 @@ async def _record(message, state, value):
 
 async def _finish(message, state, test_key, answers):
     await state.clear()
-    score = SCORERS[test_key](answers)
-    # ВНИМАНИЕ: имя и аргументы функции сохранения сверим с вашим database.py
-    db.save_result(message.from_user.id, test_key, score)
-    await message.answer(f"Тест завершён! Спасибо за ответы.\n\n"
-                         f"Предварительный балл: {score}\n"
-                         f"Подробный отчёт: /report", reply_markup=MENU)
+    try:
+        score = SCORERS[test_key](answers)
+    except Exception as e:
+        await message.answer("⚠️ Тест пройден, но балл посчитать не удалось "
+                             f"({type(e).__name__}: {e}). Пришли этот текст разработчику.",
+                             reply_markup=MENU)
+        return
+    try:
+        conn = db.connect(DB_PATH)
+        try:
+            conn.executescript(db.SCHEMA)  # на всякий случай: таблицы обязаны существовать
+            participant_id = db.add_participant(conn, code=str(message.from_user.id))
+            session_id = db.create_session(conn, participant_id)
+            db.save_result(conn, session_id, test_key, score)
+        finally:
+            conn.close()
+        tail = "\n\n💾 Результат сохранён.\nПодробный отчёт: /report"
+    except Exception as e:
+        tail = (f"\n\n⚠️ Балл посчитан, но сохранить в базу не удалось "
+                f"({type(e).__name__}: {e}). Пришли этот текст разработчику.")
+    await message.answer(f"✅ Тест завершён, спасибо за ответы!\n\n{_human_score(score)}" + tail,
+                         reply_markup=MENU)
 
 
 @router.callback_query(F.data.startswith("ans:"))
@@ -231,4 +261,3 @@ async def on_text(message: Message, state: FSMContext):
         await _finish(message, state, key, answers)
     else:
         await _send_question(message, state, new_index)
-
